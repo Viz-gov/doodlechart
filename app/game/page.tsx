@@ -397,7 +397,7 @@ export default function GamePage() {
     handleDrawFinished();
   }
 
-  // Convert drawing points to price-like data
+  // Convert drawing points to normalized values (0..1), where 1 = top of canvas
   function convertDrawingToPriceData(
     points: { x: number; y: number; t: number }[] | undefined, 
     rect: DOMRect
@@ -407,19 +407,14 @@ export default function GamePage() {
     // Normalize Y coordinates to price range (inverted because Y=0 is top)
     const normalizedPoints = points.map(point => {
       // Convert Y coordinate to price (0-1 range, inverted)
-      const normalizedY = 1 - (point.y / rect.height);
-      
-      // Scale to a realistic price range (e.g., $40,000 - $45,000)
-      const basePrice = 42500; // Base price around current BTC
-      const priceRange = 2500; // $2,500 range
-      const price = basePrice + (normalizedY - 0.5) * priceRange;
+      const normalizedY = Math.max(0, Math.min(1, 1 - (point.y / rect.height)));
       
       // Calculate volume based on drawing speed (time between points)
       const volume = calculateVolume(point, points);
       
       return {
         t: point.t * 1000, // Convert to milliseconds
-        price: Math.round(price * 100) / 100, // Round to 2 decimal places
+        price: normalizedY, // store normalized 0..1
         volume: volume
       };
     });
@@ -447,42 +442,54 @@ export default function GamePage() {
     return Math.min(0.1, Math.max(0.001, speed * 0.01)); // Cap between 0.001 and 0.1
   }
 
-  // Compare drawing data stream with actual price data stream
+  // Compare using post-scale (normalize drawing 0..1, scale to actual min/max), resampled to 60 seconds
   function compareDataStreams(
-    drawingData: DrawingPricePoint[], 
+    drawingData: DrawingPricePoint[],
     priceData: { t: number; price: number }[]
   ): { accuracy: number; drawingDirection: string; priceDirection: string } {
-    
     if (drawingData.length === 0 || priceData.length === 0) {
       return { accuracy: 0, drawingDirection: "unknown", priceDirection: "unknown" };
     }
-    
-    // Calculate direction for drawing data
-    const drawingStartPrice = drawingData[0].price;
-    const drawingEndPrice = drawingData[drawingData.length - 1].price;
-    const drawingChange = drawingEndPrice - drawingStartPrice;
-    const drawingDirection = drawingChange > 0 ? "up" : drawingChange < 0 ? "down" : "flat";
-    
-    // Calculate direction for actual price data
-    const priceStartPrice = priceData[0].price;
-    const priceEndPrice = priceData[priceData.length - 1].price;
-    const priceChange = priceEndPrice - priceStartPrice;
-    const priceDirection = priceChange > 0 ? "up" : priceChange < 0 ? "down" : "flat";
-    
-    // Calculate accuracy based on direction match
-    let accuracy = 0;
-    if (drawingDirection === priceDirection) {
-      accuracy = 100;
-    } else if (drawingDirection === "flat" || priceDirection === "flat") {
-      accuracy = 50;
-    } else {
-      accuracy = 0;
+
+    // Ensure drawing is normalized (0..1) even for older saved drawings in dollars
+    const maxDrawing = Math.max(...drawingData.map((d) => d.price));
+    const minDrawing = Math.min(...drawingData.map((d) => d.price));
+    const looksDollar = maxDrawing > 2; // heuristic
+    const normalizedDrawing: { t: number; value: number }[] = looksDollar
+      ? drawingData.map((d) => ({ t: d.t, value: (d.price - minDrawing) / Math.max(1e-9, maxDrawing - minDrawing) }))
+      : drawingData.map((d) => ({ t: d.t, value: Math.max(0, Math.min(1, d.price)) }));
+
+    // Build actual price series
+    const actual: { t: number; value: number }[] = priceData.map((p) => ({ t: p.t, value: p.price }));
+
+    // Resample both to 60 equally spaced points in time
+    const N = 60;
+    const drawing60 = resampleValuesByTime(normalizedDrawing, N);
+    const actual60 = resampleValuesByTime(actual, N);
+
+    // Post-scale drawing (0..1) to actual min/max window
+    const actualMin = Math.min(...actual60);
+    const actualMax = Math.max(...actual60);
+    const actualRange = Math.max(1e-9, actualMax - actualMin);
+    const drawingScaled = drawing60.map((v) => actualMin + v * actualRange);
+
+    // Direction
+    const drawingDirection = drawingScaled[drawingScaled.length - 1] - drawingScaled[0] > 0 ? "up"
+      : drawingScaled[drawingScaled.length - 1] - drawingScaled[0] < 0 ? "down" : "flat";
+    const priceDirection = actual60[actual60.length - 1] - actual60[0] > 0 ? "up"
+      : actual60[actual60.length - 1] - actual60[0] < 0 ? "down" : "flat";
+
+    // Movement similarity via normalized MAE
+    let mae = 0;
+    for (let i = 0; i < N; i++) {
+      mae += Math.abs(drawingScaled[i] - actual60[i]) / actualRange;
     }
-    
-    // Additional accuracy calculation based on price movement similarity
-    const priceMovementSimilarity = calculatePriceMovementSimilarity(drawingData, priceData);
-    accuracy = Math.round((accuracy + priceMovementSimilarity) / 2);
-    
+    const maeNorm = mae / N; // 0..1
+    const movementScore = Math.round(Math.max(0, Math.min(100, (1 - maeNorm) * 100)));
+
+    const directionScore = drawingDirection === priceDirection ? 100 : (drawingDirection === "flat" || priceDirection === "flat") ? 50 : 0;
+    const accuracy = Math.round((movementScore + directionScore) / 2);
+
     return { accuracy, drawingDirection, priceDirection };
   }
 
@@ -538,6 +545,28 @@ export default function GamePage() {
     
     const denominator = Math.sqrt(sumSq1 * sumSq2);
     return denominator === 0 ? 0 : numerator / denominator;
+  }
+
+  // Utility: resample series to N points based on their time (linear interpolation)
+  function resampleValuesByTime(points: { t: number; value: number }[], n: number): number[] {
+    if (!points || points.length === 0) return Array(n).fill(0);
+    const sorted = [...points].sort((a, b) => a.t - b.t);
+    const start = sorted[0].t;
+    const end = sorted[sorted.length - 1].t;
+    const span = Math.max(1, end - start);
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const target = start + (span * i) / (n - 1);
+      // find bracket
+      let j = 1;
+      while (j < sorted.length && sorted[j].t < target) j++;
+      const p2 = sorted[j] || sorted[sorted.length - 1];
+      const p1 = sorted[j - 1] || sorted[0];
+      const seg = Math.max(1e-9, p2.t - p1.t);
+      const alpha = Math.max(0, Math.min(1, (target - p1.t) / seg));
+      out.push(p1.value + (p2.value - p1.value) * alpha);
+    }
+    return out;
   }
 
   // Simple drawing direction analysis (placeholder - in real implementation, use image analysis)
@@ -707,6 +736,9 @@ export default function GamePage() {
                   </div>
                   <div style={{ fontSize: 12, opacity: 0.6 }}>
                     Price data points: {priceData.length}
+                  </div>
+                  <div style={{ marginTop: 8 }}>
+                    <MiniSeriesChart data={priceData} height={160} />
                   </div>
                 </div>
               </div>
@@ -990,6 +1022,78 @@ function SavedDetailsModal({ item, onClose }: { item: any; onClose: () => void }
   );
 }
 
+
+function MiniSeriesChart({ data, height = 160 }: { data: { t: number; price: number }[]; height?: number }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const parent = c.parentElement as HTMLElement | null;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+
+    const draw = () => {
+      const rect = parent?.getBoundingClientRect();
+      const width = Math.max(1, Math.floor((rect?.width || 320)));
+      const h = height;
+      const dpr = window.devicePixelRatio || 1;
+      c.style.width = width + "px";
+      c.style.height = h + "px";
+      c.width = Math.floor(width * dpr);
+      c.height = Math.floor(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, h);
+
+      // grid
+      const gridColor = "rgba(242,242,242,0.06)";
+      const strongColor = "rgba(242,242,242,0.12)";
+      const minorStep = Math.max(8, Math.round(width / 24));
+      const majorEvery = 4;
+      for (let x = 0, i = 0; x <= width; x += minorStep, i++) {
+        ctx.strokeStyle = i % majorEvery === 0 ? strongColor : gridColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+      for (let y = 0, j = 0; y <= h; y += minorStep, j++) {
+        ctx.strokeStyle = j % majorEvery === 0 ? strongColor : gridColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+
+      // series
+      const series = data && data.length > 0 ? data : [];
+      if (series.length < 2) return;
+      const prices = series.map((p) => p.price);
+      const min = Math.min(...prices);
+      const max = Math.max(...prices);
+      const range = Math.max(1e-9, max - min);
+      const stepX = width / Math.max(1, series.length - 1);
+      ctx.strokeStyle = "#3b82f6";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < series.length; i++) {
+        const x = i * stepX;
+        const y = h - ((series[i].price - min) / range) * h;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+
+    const ro = new ResizeObserver(() => draw());
+    if (parent) ro.observe(parent);
+    draw();
+    return () => ro.disconnect();
+  }, [data, height]);
+
+  return <canvas ref={canvasRef} />;
+}
 
 function SideDraw({ thickness = 6, onSaved, token, timeframe }: { thickness?: number; onSaved?: (items: { id: string; timestamp: number; dataUrl: string; width: number; height: number }[]) => void; token?: string; timeframe?: string }) {
   const [isReady, setIsReady] = useState(false);
