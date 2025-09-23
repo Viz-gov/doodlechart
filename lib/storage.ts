@@ -1,3 +1,9 @@
+export interface DrawingPricePoint {
+  t: number;     // timestamp (relative to drawing start)
+  price: number; // normalized price (0-1 range, then scaled)
+  volume?: number; // optional volume based on drawing pressure/speed
+}
+
 export interface SavedDrawingItem {
   id: string;
   timestamp: number;
@@ -7,6 +13,7 @@ export interface SavedDrawingItem {
   token?: string;
   timeframe?: string;
   points?: { x: number; y: number; t: number }[];
+  drawingPriceData?: DrawingPricePoint[]; // Add this
 }
 
 export function getSavedDrawings(storageKey: string): SavedDrawingItem[] {

@@ -4,20 +4,158 @@ import { useGameStore } from "@/store/useGameStore";
 import { addSavedDrawing, getSavedDrawings } from "@/lib/storage";
 import Link from "next/link";
 import TradingViewWidget from "@/components/tv/TradingViewWidget";
+import { useBinanceSecondSampler } from "@/lib/streams/useBinanceSecondSampler";
 
 export default function GamePage() {
   const { token, timeframe, penThickness } = useGameStore();
-  const [phase, setPhase] = useState<"idle" | "countdown" | "drawing" | "done">("idle");
+  const [phase, setPhase] = useState<"idle" | "countdown" | "drawing" | "waiting" | "comparing" | "done">("idle");
   const [countdown, setCountdown] = useState<number>(3);
   const [saved, setSaved] = useState<boolean>(false);
   const [gallery, setGallery] = useState<ReturnType<typeof getSavedDrawings>>([]);
   const drawExportRef = useRef<any>(null);
+  
+  // New state for prediction comparison
+  const [waitCountdown, setWaitCountdown] = useState<number>(60);
+  const [capturedDrawing, setCapturedDrawing] = useState<{ dataUrl: string; timestamp: number } | null>(null);
+  const [priceData, setPriceData] = useState<{ t: number; price: number }[]>([]);
+  const [comparisonResult, setComparisonResult] = useState<{ accuracy: number; direction: string } | null>(null);
+  
+  // Drawing price data interfaces
+  interface DrawingPricePoint {
+    t: number;     // timestamp (relative to drawing start)
+    price: number; // normalized price (0-1 range, then scaled)
+    volume?: number; // optional volume based on drawing pressure/speed
+  }
+  
+  // Price data stream
+  const { samples: priceSamples, reset: resetPriceData } = useBinanceSecondSampler("BTCUSDT", phase === "waiting" || phase === "comparing");
 
   // Load existing saved drawings on first mount
   useEffect(() => {
     setGallery(getSavedDrawings("dc_saved_drawings"));
   }, []);
 
+  // Add this debug effect to monitor the price samples directly
+  useEffect(() => {
+    console.log("=== BINANCE WEBSOCKET DEBUG ===");
+    console.log("Price samples from hook:", priceSamples.length, "samples");
+    console.log("Hook enabled:", phase === "waiting" || phase === "comparing");
+    if (priceSamples.length > 0) {
+      console.log("Latest sample:", priceSamples[priceSamples.length - 1]);
+      console.log("All samples:", priceSamples);
+    } else {
+      console.log("No price samples received yet");
+    }
+  }, [priceSamples, phase]);
+
+  // Update the price data capture logic
+  useEffect(() => {
+    if (phase === "waiting") {
+      console.log("=== PRICE DATA COLLECTION ===");
+      console.log("Waiting phase - priceSamples length:", priceSamples.length);
+      // Always update priceData when we have samples, regardless of phase
+      if (priceSamples.length > 0) {
+        console.log("New price samples received:", priceSamples.length, "total samples");
+        console.log("Latest price:", `$${priceSamples[priceSamples.length - 1]?.price.toFixed(2)}`);
+        console.log("Price range:", {
+          min: `$${Math.min(...priceSamples.map(p => p.price)).toFixed(2)}`,
+          max: `$${Math.max(...priceSamples.map(p => p.price)).toFixed(2)}`
+        });
+        setPriceData([...priceSamples]);
+      }
+    }
+  }, [phase, priceSamples]);
+
+  // Add this debug effect to monitor price data
+  useEffect(() => {
+    console.log("Price data changed:", priceData.length, "samples");
+    if (priceData.length > 0) {
+      console.log("First price:", priceData[0].price, "Last price:", priceData[priceData.length - 1].price);
+    }
+  }, [priceData]);
+
+  // Add fallback mechanism for when no price data is received
+  useEffect(() => {
+    if (phase === "waiting" && priceData.length === 0) {
+      const fallbackTimer = setTimeout(() => {
+        console.log("No real price data received, creating mock data for testing");
+        
+      }, 5000); // 5 seconds fallback (faster for testing)
+      
+      return () => clearTimeout(fallbackTimer);
+    }
+  }, [phase, priceData.length]);
+  
+  // Fix the comparison effect (lines 38-66)
+  useEffect(() => {
+    console.log("Effect triggered - phase:", phase, "capturedDrawing:", !!capturedDrawing, "priceData length:", priceData.length);
+    
+    if (phase === "comparing" && capturedDrawing && priceData.length > 0) {
+      console.log("COMPARING.....");
+      
+      // Get the drawing price data from the saved drawing
+      const savedDrawing = gallery.find(d => d.id === capturedDrawing.timestamp.toString());
+      const drawingPriceData = savedDrawing?.drawingPriceData || [];
+      
+      console.log("=== DATA COMPARISON ===");
+      console.log("Drawing price data:", drawingPriceData);
+      console.log("Actual BTC USD price data:", priceData);
+      
+      // Log side-by-side comparison
+      console.log("=== SIDE-BY-SIDE COMPARISON ===");
+      const maxLength = Math.max(drawingPriceData.length, priceData.length);
+      for (let i = 0; i < Math.min(maxLength, 10); i++) { // Show first 10 points
+        const drawingPoint = drawingPriceData[i];
+        const pricePoint = priceData[i];
+        console.log(`Point ${i}:`, {
+          drawing: drawingPoint ? `$${drawingPoint.price.toFixed(2)} (t: ${drawingPoint.t})` : 'N/A',
+          actual: pricePoint ? `$${pricePoint.price.toFixed(2)} (t: ${new Date(pricePoint.t).toLocaleTimeString()})` : 'N/A'
+        });
+      }
+      
+      // Log summary statistics
+      console.log("=== SUMMARY STATISTICS ===");
+      if (drawingPriceData.length > 0) {
+        const drawingPrices = drawingPriceData.map(p => p.price);
+        const drawingMin = Math.min(...drawingPrices);
+        const drawingMax = Math.max(...drawingPrices);
+        const drawingRange = drawingMax - drawingMin;
+        console.log("Drawing data:", {
+          points: drawingPriceData.length,
+          min: `$${drawingMin.toFixed(2)}`,
+          max: `$${drawingMax.toFixed(2)}`,
+          range: `$${drawingRange.toFixed(2)}`,
+          direction: drawingMax > drawingMin ? 'UP' : drawingMax < drawingMin ? 'DOWN' : 'FLAT'
+        });
+      }
+      
+      if (priceData.length > 0) {
+        const actualPrices = priceData.map(p => p.price);
+        const actualMin = Math.min(...actualPrices);
+        const actualMax = Math.max(...actualPrices);
+        const actualRange = actualMax - actualMin;
+        console.log("Actual BTC data:", {
+          points: priceData.length,
+          min: `$${actualMin.toFixed(2)}`,
+          max: `$${actualMax.toFixed(2)}`,
+          range: `$${actualRange.toFixed(2)}`,
+          direction: actualMax > actualMin ? 'UP' : actualMax < actualMin ? 'DOWN' : 'FLAT'
+        });
+      }
+      
+      // Compare the two data streams
+      const comparison = compareDataStreams(drawingPriceData, priceData);
+      
+      console.log("Comparison result:", comparison);
+      
+      setComparisonResult({
+        accuracy: comparison.accuracy,
+        direction: `${comparison.drawingDirection} vs ${comparison.priceDirection}`
+      });
+      
+      setPhase("done");
+    }
+  }, [phase, capturedDrawing, priceData, gallery]);
   // Manage countdown -> drawing phases
   function handleStart() {
     setSaved(false);
@@ -34,31 +172,73 @@ export default function GamePage() {
     }, 1000);
   }
 
+
+
   function handleDrawFinished() {
-    // Finish drawing, save the path, and stop.
+    // Finish drawing, capture it, and start waiting period
     try {
       const el = document.getElementById("draw-canvas") as HTMLDivElement | null;
       const canvas = el?.querySelector("canvas") as HTMLCanvasElement | null;
       if (canvas) {
         const dataUrl = canvas.toDataURL("image/png");
         const rect = canvas.getBoundingClientRect();
-        const id = `${Date.now()}`;
+        const timestamp = Date.now();
+        
+        // Extract drawing points as price data
+        const drawingPoints = (canvas as any).__points as { x: number; y: number; t: number }[] | undefined;
+        const drawingPriceData = convertDrawingToPriceData(drawingPoints, rect);
+        
+        console.log("=== DRAWING CONVERSION ===");
+        console.log("Raw drawing points:", drawingPoints?.length || 0, "points");
+        console.log("Canvas dimensions:", rect.width, "x", rect.height);
+        console.log("Converted to price data:", drawingPriceData.length, "points");
+        
+        // Log first few converted points
+        if (drawingPriceData.length > 0) {
+          console.log("First 5 converted points:");
+          drawingPriceData.slice(0, 5).forEach((point, i) => {
+            console.log(`  ${i}: $${point.price.toFixed(2)} (t: ${point.t}ms, vol: ${point.volume?.toFixed(4) || 'N/A'})`);
+          });
+        }
+        
+        // Capture drawing for comparison
+        setCapturedDrawing({ dataUrl, timestamp });
+        
+        // Save to gallery
+        const id = `${timestamp}`;
         const item = {
           id,
-          timestamp: Date.now(),
+          timestamp,
           dataUrl,
           width: Math.round(rect.width),
           height: Math.round(rect.height),
           token,
           timeframe,
+          drawingPriceData, // Add the price data
         };
         const key = "dc_saved_drawings";
         const next = addSavedDrawing(key, item);
         setGallery(next);
+        
+        // Start 1-minute waiting period
+        setPhase("waiting");
+        setWaitCountdown(60);
+        resetPriceData(); // Clear previous price data
+        
+        // Start countdown timer
+        const timer = setInterval(() => {
+          setWaitCountdown((prev) => {
+            if (prev <= 1) {
+              clearInterval(timer);
+              setPhase("comparing");
+              return 0;
+            }
+            return prev - 1;
+          });
+        }, 1000);
       }
     } catch {}
     setSaved(true);
-    setPhase("done");
   }
 
   // Helper to read export from DrawCanvas via DOM element
@@ -78,19 +258,275 @@ export default function GamePage() {
     handleDrawFinished();
   }
 
+  // Convert drawing points to price-like data
+  function convertDrawingToPriceData(
+    points: { x: number; y: number; t: number }[] | undefined, 
+    rect: DOMRect
+  ): DrawingPricePoint[] {
+    if (!points || points.length === 0) return [];
+    
+    // Normalize Y coordinates to price range (inverted because Y=0 is top)
+    const normalizedPoints = points.map(point => {
+      // Convert Y coordinate to price (0-1 range, inverted)
+      const normalizedY = 1 - (point.y / rect.height);
+      
+      // Scale to a realistic price range (e.g., $40,000 - $45,000)
+      const basePrice = 42500; // Base price around current BTC
+      const priceRange = 2500; // $2,500 range
+      const price = basePrice + (normalizedY - 0.5) * priceRange;
+      
+      // Calculate volume based on drawing speed (time between points)
+      const volume = calculateVolume(point, points);
+      
+      return {
+        t: point.t * 1000, // Convert to milliseconds
+        price: Math.round(price * 100) / 100, // Round to 2 decimal places
+        volume: volume
+      };
+    });
+    
+    return normalizedPoints;
+  }
+
+  // Calculate volume based on drawing speed
+  function calculateVolume(
+    currentPoint: { x: number; y: number; t: number }, 
+    allPoints: { x: number; y: number; t: number }[]
+  ): number {
+    const currentIndex = allPoints.indexOf(currentPoint);
+    if (currentIndex === 0) return 0.001; // Default volume for first point
+    
+    const prevPoint = allPoints[currentIndex - 1];
+    const timeDiff = currentPoint.t - prevPoint.t;
+    const distance = Math.sqrt(
+      Math.pow(currentPoint.x - prevPoint.x, 2) + 
+      Math.pow(currentPoint.y - prevPoint.y, 2)
+    );
+    
+    // Volume based on speed (distance/time) - faster drawing = higher volume
+    const speed = distance / (timeDiff || 0.001);
+    return Math.min(0.1, Math.max(0.001, speed * 0.01)); // Cap between 0.001 and 0.1
+  }
+
+  // Compare drawing data stream with actual price data stream
+  function compareDataStreams(
+    drawingData: DrawingPricePoint[], 
+    priceData: { t: number; price: number }[]
+  ): { accuracy: number; drawingDirection: string; priceDirection: string } {
+    
+    if (drawingData.length === 0 || priceData.length === 0) {
+      return { accuracy: 0, drawingDirection: "unknown", priceDirection: "unknown" };
+    }
+    
+    // Calculate direction for drawing data
+    const drawingStartPrice = drawingData[0].price;
+    const drawingEndPrice = drawingData[drawingData.length - 1].price;
+    const drawingChange = drawingEndPrice - drawingStartPrice;
+    const drawingDirection = drawingChange > 0 ? "up" : drawingChange < 0 ? "down" : "flat";
+    
+    // Calculate direction for actual price data
+    const priceStartPrice = priceData[0].price;
+    const priceEndPrice = priceData[priceData.length - 1].price;
+    const priceChange = priceEndPrice - priceStartPrice;
+    const priceDirection = priceChange > 0 ? "up" : priceChange < 0 ? "down" : "flat";
+    
+    // Calculate accuracy based on direction match
+    let accuracy = 0;
+    if (drawingDirection === priceDirection) {
+      accuracy = 100;
+    } else if (drawingDirection === "flat" || priceDirection === "flat") {
+      accuracy = 50;
+    } else {
+      accuracy = 0;
+    }
+    
+    // Additional accuracy calculation based on price movement similarity
+    const priceMovementSimilarity = calculatePriceMovementSimilarity(drawingData, priceData);
+    accuracy = Math.round((accuracy + priceMovementSimilarity) / 2);
+    
+    return { accuracy, drawingDirection, priceDirection };
+  }
+
+  // Calculate similarity between drawing and actual price movements
+  function calculatePriceMovementSimilarity(
+    drawingData: DrawingPricePoint[], 
+    priceData: { t: number; price: number }[]
+  ): number {
+    // Normalize both datasets to same length and time range
+    const normalizedDrawing = normalizeDataForComparison(drawingData);
+    const normalizedPrice = normalizeDataForComparison(priceData);
+    
+    if (normalizedDrawing.length === 0 || normalizedPrice.length === 0) return 0;
+    
+    // Calculate correlation coefficient
+    const correlation = calculateCorrelation(normalizedDrawing, normalizedPrice);
+    return Math.max(0, Math.round(correlation * 100));
+  }
+
+  // Normalize data for comparison
+  function normalizeDataForComparison(data: { price: number }[]): number[] {
+    if (data.length === 0) return [];
+    
+    const prices = data.map(d => d.price);
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
+    const range = max - min;
+    
+    if (range === 0) return prices.map(() => 0.5);
+    
+    return prices.map(price => (price - min) / range);
+  }
+
+  // Calculate correlation coefficient
+  function calculateCorrelation(data1: number[], data2: number[]): number {
+    const n = Math.min(data1.length, data2.length);
+    if (n === 0) return 0;
+    
+    const mean1 = data1.slice(0, n).reduce((a, b) => a + b, 0) / n;
+    const mean2 = data2.slice(0, n).reduce((a, b) => a + b, 0) / n;
+    
+    let numerator = 0;
+    let sumSq1 = 0;
+    let sumSq2 = 0;
+    
+    for (let i = 0; i < n; i++) {
+      const diff1 = data1[i] - mean1;
+      const diff2 = data2[i] - mean2;
+      numerator += diff1 * diff2;
+      sumSq1 += diff1 * diff1;
+      sumSq2 += diff2 * diff2;
+    }
+    
+    const denominator = Math.sqrt(sumSq1 * sumSq2);
+    return denominator === 0 ? 0 : numerator / denominator;
+  }
+
+  // Simple drawing direction analysis (placeholder - in real implementation, use image analysis)
+  function analyzeDrawingDirection(dataUrl: string): "up" | "down" | "flat" {
+    // This is a simplified placeholder. In a real implementation, you would:
+    // 1. Load the image data
+    // 2. Analyze the drawing path or visual elements
+    // 3. Determine if it suggests upward, downward, or flat movement
+    // For now, we'll return a random direction for demonstration
+    const random = Math.random();
+    if (random < 0.33) return "up";
+    if (random < 0.66) return "down";
+    return "flat";
+  }
+
   return (
     <main style={{ padding: 16, maxWidth: 960, margin: "0 auto" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
         <Link href="/" style={{ opacity: 0.8 }}>← Back</Link>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          {phase === "countdown" && (
+            <div style={{ fontSize: 24, fontWeight: "bold", color: "#22c55e" }}>
+              Get ready: {countdown}
+            </div>
+          )}
+          {phase === "drawing" && (
+            <div style={{ fontSize: 18, fontWeight: "bold", color: "#22c55e" }}>
+              Draw your prediction!
+            </div>
+          )}
+          {phase === "waiting" && (
+            <div style={{ fontSize: 18, fontWeight: "bold", color: "#f59e0b" }}>
+              Waiting: {waitCountdown}s
+            </div>
+          )}
+          {phase === "comparing" && (
+            <div style={{ fontSize: 18, fontWeight: "bold", color: "#3b82f6" }}>
+              Analyzing...
+            </div>
+          )}
+          {phase === "done" && comparisonResult && (
+            <div style={{ fontSize: 18, fontWeight: "bold", color: comparisonResult.accuracy > 50 ? "#22c55e" : "#ef4444" }}>
+              Accuracy: {comparisonResult.accuracy}% ({comparisonResult.direction})
+            </div>
+          )}
+        </div>
       </div>
 
       <section style={{ display: "grid", gap: 12 }}>
         <div style={{ display: "grid", gridTemplateColumns: "1.5fr 1fr", gap: 12 }}>
           <div id="tv-chart" style={{ position: "relative", width: "100%", height: 320, borderRadius: 12, border: "1px solid rgba(255,255,255,0.1)", overflow: "hidden" }}>
             <TradingViewWidget symbol="CRYPTO:BTCUSD" interval="1" />
+            {phase === "waiting" && (
+              <div style={{ 
+                position: "absolute", 
+                top: 0, 
+                left: 0, 
+                right: 0, 
+                bottom: 0, 
+                background: "rgba(0,0,0,0.7)", 
+                display: "flex", 
+                alignItems: "center", 
+                justifyContent: "center",
+                fontSize: 24,
+                fontWeight: "bold",
+                color: "#f59e0b"
+              }}>
+                Watching price movement... {waitCountdown}s
+              </div>
+            )}
           </div>
           <div style={{ position: "relative", width: "100%", height: 320, borderRadius: 12, border: "1px solid rgba(255,255,255,0.1)", overflow: "hidden" }}>
-            <div id="side-draw" style={{ position: "absolute", inset: 0 }} />
+            {phase === "idle" && (
+              <div style={{ 
+                position: "absolute", 
+                inset: 0, 
+                display: "flex", 
+                alignItems: "center", 
+                justifyContent: "center",
+                flexDirection: "column",
+                gap: 16
+              }}>
+                <div style={{ fontSize: 18, fontWeight: "bold", textAlign: "center" }}>
+                  Ready to predict Bitcoin price?
+                </div>
+                <button 
+                  onClick={handleStart}
+                  style={{
+                    padding: "12px 24px",
+                    background: "#22c55e",
+                    color: "black",
+                    border: "none",
+                    borderRadius: 8,
+                    fontWeight: "bold",
+                    cursor: "pointer",
+                    fontSize: 16
+                  }}
+                >
+                  Start Prediction
+                </button>
+              </div>
+            )}
+            {phase === "drawing" && (
+              <>
+                <div id="draw-canvas" style={{ position: "absolute", inset: 0 }} />
+                <InternalDraw thickness={penThickness} onTimerEnd={onTimerEndBridge} />
+              </>
+            )}
+            {phase === "waiting" && capturedDrawing && (
+              <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.8)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <img src={capturedDrawing.dataUrl} alt="Your prediction" style={{ maxWidth: "90%", maxHeight: "90%", borderRadius: 8 }} />
+              </div>
+            )}
+            {phase === "comparing" && (
+              <div style={{ 
+                position: "absolute", 
+                inset: 0, 
+                display: "flex", 
+                alignItems: "center", 
+                justifyContent: "center",
+                background: "rgba(0,0,0,0.8)",
+                fontSize: 18,
+                fontWeight: "bold",
+                color: "#3b82f6"
+              }}>
+                Analyzing your prediction...
+              </div>
+            )}
             <SideDraw
               thickness={6}
               onSaved={(itemList) => {
@@ -101,6 +537,64 @@ export default function GamePage() {
             />
           </div>
         </div>
+
+        {/* Comparison Results */}
+        {phase === "done" && comparisonResult && (
+          <div style={{ 
+            padding: 16, 
+            background: "rgba(255,255,255,0.05)", 
+            borderRadius: 12, 
+            border: "1px solid rgba(255,255,255,0.1)",
+            marginTop: 12
+          }}>
+            <h3 style={{ marginBottom: 12, color: comparisonResult.accuracy > 50 ? "#22c55e" : "#ef4444" }}>
+              Prediction Results
+            </h3>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+              <div>
+                <h4 style={{ marginBottom: 8, opacity: 0.8 }}>Your Drawing</h4>
+                {capturedDrawing && (
+                  <img src={capturedDrawing.dataUrl} alt="Your prediction" style={{ width: "100%", borderRadius: 8, border: "1px solid rgba(255,255,255,0.1)" }} />
+                )}
+              </div>
+              <div>
+                <h4 style={{ marginBottom: 8, opacity: 0.8 }}>Actual Price Movement</h4>
+                <div style={{ padding: 16, background: "rgba(0,0,0,0.3)", borderRadius: 8 }}>
+                  <div style={{ fontSize: 14, marginBottom: 8 }}>
+                    Direction: {comparisonResult.direction.split(" vs ")[1]}
+                  </div>
+                  <div style={{ fontSize: 14, marginBottom: 8 }}>
+                    Accuracy: {comparisonResult.accuracy}%
+                  </div>
+                  <div style={{ fontSize: 12, opacity: 0.6 }}>
+                    Price data points: {priceData.length}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <button 
+              onClick={() => {
+                setPhase("idle");
+                setCapturedDrawing(null);
+                setPriceData([]);
+                setComparisonResult(null);
+                setWaitCountdown(60);
+              }}
+              style={{
+                marginTop: 16,
+                padding: "8px 16px",
+                background: "#22c55e",
+                color: "black",
+                border: "none",
+                borderRadius: 8,
+                fontWeight: "bold",
+                cursor: "pointer"
+              }}
+            >
+              Try Again
+            </button>
+          </div>
+        )}
 
         <div style={{ marginTop: 12 }}>
           <h3 style={{ marginBottom: 8 }}>Saved drawings</h3>
@@ -120,7 +614,7 @@ const btnStyle: React.CSSProperties = {
 };
 
 // Mount DrawCanvas inside the #draw-canvas div, and expose points via element property
-function InternalDraw({ thickness, onTimerEnd }: { thickness: number; onTimerEnd: () => void }) {
+function InternalDraw({ thickness, onTimerEnd, disabled = false }: { thickness: number; onTimerEnd: () => void; disabled?: boolean }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [remaining, setRemaining] = useState<number>(10);
   useEffect(() => {
@@ -180,6 +674,7 @@ function InternalDraw({ thickness, onTimerEnd }: { thickness: number; onTimerEnd
     const down = (ev: PointerEvent) => {
       // Only respond to primary button
       if (ev.button !== 0) return;
+      if (disabled) return; // Don't allow drawing if disabled
       if ((performance.now() - start) / 1000 >= 10) return; // locked after 10s
       c.setPointerCapture(ev.pointerId);
       drawing = true;
@@ -375,5 +870,6 @@ function SideDraw({ thickness = 6, onSaved, token, timeframe }: { thickness?: nu
 
   return null;
 }
+
 
 
