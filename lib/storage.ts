@@ -14,6 +14,8 @@ export interface SavedDrawingItem {
   timeframe?: string;
   points?: { x: number; y: number; t: number }[];
   drawingPriceData?: DrawingPricePoint[]; // Add this
+  accuracy?: number;
+  direction?: string; // e.g., "up vs down"
 }
 
 export function getSavedDrawings(storageKey: string): SavedDrawingItem[] {
@@ -31,6 +33,23 @@ export function getSavedDrawings(storageKey: string): SavedDrawingItem[] {
 export function addSavedDrawing(storageKey: string, item: SavedDrawingItem): SavedDrawingItem[] {
   const prev = getSavedDrawings(storageKey);
   const next = [...prev, item];
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next));
+  } catch {}
+  return next;
+}
+
+export function updateSavedDrawing(
+  storageKey: string,
+  id: string,
+  partial: Partial<SavedDrawingItem>
+): SavedDrawingItem[] {
+  const prev = getSavedDrawings(storageKey);
+  const idx = prev.findIndex((it) => it.id === id);
+  if (idx === -1) return prev;
+  const updated = { ...prev[idx], ...partial } as SavedDrawingItem;
+  const next = [...prev];
+  next[idx] = updated;
   try {
     localStorage.setItem(storageKey, JSON.stringify(next));
   } catch {}
